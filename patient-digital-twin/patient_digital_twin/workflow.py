@@ -28,6 +28,7 @@ from .texturing import (
     TextureOptions,
     TextureReference,
     TextureRuntime,
+    TextureWorker,
     check_runtime,
     default_texture_reference,
     texture_mesh,
@@ -183,13 +184,14 @@ class PatientWorkflow:
         edited_stage = assets.read_edited_geometry(body, edited) if edited else None
         if texturing:
             runtime, identity = texturing
-            for index, (name, reference) in enumerate(textures.items(), 1):
-                print(f'Texturing {index}/{len(textures)}: {name}', flush=True)
-                structure = body.anatomy.structures[name]
-                textured = texture_mesh(structure.mesh, reference, self.texture_options, runtime=runtime,
-                                        workspace=root / 'textures', identity=identity)
-                structure.mesh = textured.mesh
-                state['report']['textures'][name] = textured.metadata
+            with TextureWorker(runtime) as worker:
+                for index, (name, reference) in enumerate(textures.items(), 1):
+                    print(f'Texturing {index}/{len(textures)}: {name}', flush=True)
+                    structure = body.anatomy.structures[name]
+                    textured = texture_mesh(structure.mesh, reference, self.texture_options, runtime=runtime,
+                                            workspace=root / 'textures', identity=identity, worker=worker)
+                    structure.mesh = textured.mesh
+                    state['report']['textures'][name] = textured.metadata
         _restore_topology(body, original_graphs, set(export['vessel_names']) | set(export['topology_names']),
                           spacing_m)
         checkpoint.update(stage='export')

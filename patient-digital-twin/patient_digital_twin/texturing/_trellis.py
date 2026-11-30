@@ -5,9 +5,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import json
+import os
 import sys
+import traceback
 from pathlib import Path
 from uuid import uuid4
 
@@ -17,6 +20,8 @@ MODEL = 'microsoft/TRELLIS.2-4B'
 IMAGE_ENCODER = 'facebook/dinov3-vitl16-pretrain-lvd1689m'
 # Native modules built by `patient-digital-twin setup texture`.
 NATIVE_MODULES = ('cumesh', 'flex_gemm', 'o_voxel', 'nvdiffrast.torch', 'flash_attn', 'trellis2.pipelines')
+# Keep all texturing sub-models resident on GPU when VRAM meets this threshold (bytes).
+FULL_GPU_VRAM_BYTES = 24 * 1024 ** 3
 
 
 def match_tile_palette(generated, reference):
@@ -75,22 +80,37 @@ def load_pipeline(model: str):
     return pipeline
 
 
-def run(work: Path) -> None:
-    config = json.loads((work / "config.json").read_text())
-    sys.path.insert(0, config["trellis_root"])
+def _prepare_pipeline(trellis_root: str, model: str):
+    """Import CUDA dependencies, load the texturing pipeline once, and place it on GPU."""
+    if trellis_root not in sys.path:
+        sys.path.insert(0, trellis_root)
+    import torch
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("TRELLIS.2 requires CUDA; use its configured Python environment")
+    torch.set_grad_enabled(False)
+    pipeline = load_pipeline(model)
+    # On high-VRAM GPUs (>=24 GiB), keep sub-models resident on GPU instead of shuttling per step.
+    get_props = getattr(torch.cuda, "get_device_properties", None)
+    if callable(get_props):
+        with contextlib.suppress(Exception):
+            if get_props(0).total_memory >= FULL_GPU_VRAM_BYTES:
+                pipeline.low_vram = False
+    pipeline.cuda()
+    return pipeline
+
+
+def texture_one(work: Path, pipeline) -> None:
+    """Texture a single prepared workspace using an already-loaded ``pipeline``."""
     import torch
     import trimesh
     from cumesh.cumesh import Atlas
     from PIL import Image
 
-    if not torch.cuda.is_available():
-        raise RuntimeError("TRELLIS.2 requires CUDA; use its configured Python environment")
-    torch.set_grad_enabled(False)
+    config = json.loads((work / "config.json").read_text())
     torch.manual_seed(config["seed"])
     with np.load(work / "mesh.npz", allow_pickle=False) as arrays:
         source = trimesh.Trimesh(vertices=arrays["vertices"], faces=arrays["faces"], process=False)
-    pipeline = load_pipeline(config["model"])
-    pipeline.cuda()
     mesh = pipeline.preprocess_mesh(source.copy())
     with Image.open(config["texture_square"]) as image:
         reference = image.convert("RGB")
@@ -108,6 +128,7 @@ def run(work: Path) -> None:
     if not np.array_equal(vmap[faces], source.faces):
         raise ValueError("UV atlas changed triangle identity")
     uv[:, 1] = 1 - uv[:, 1]
+
     class TexturingMesh(trimesh.Trimesh):
         @property
         def vertex_normals(self):
@@ -138,6 +159,62 @@ def run(work: Path) -> None:
     Image.fromarray(packed[..., 1]).save(work / "roughness.png")
     np.savez(work / "textured.npz", vertex_map=vmap, faces=faces, uv=textured.visual.uv)
     (work / "config.json").write_text(json.dumps(config, indent=2) + "\n")
+    empty_cache = getattr(torch.cuda, "empty_cache", None)
+    if callable(empty_cache):
+        empty_cache()
+
+
+def run(work: Path) -> None:
+    """Load the pipeline and texture one workspace (single-shot CLI mode)."""
+    config = json.loads((work / "config.json").read_text())
+    pipeline = _prepare_pipeline(config["trellis_root"], config["model"])
+    texture_one(work, pipeline)
+
+
+@contextlib.contextmanager
+def _redirect_stdio(log_path: Path, restore_fd: int):
+    """Send both Python and C++/CUDA stdout/stderr to ``log_path`` for one job."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    with log_path.open("w", encoding="utf-8") as log:
+        os.dup2(log.fileno(), 1)
+        os.dup2(log.fileno(), 2)
+        try:
+            with contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
+                yield
+        finally:
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os.dup2(restore_fd, 1)
+            os.dup2(restore_fd, 2)
+
+
+def serve(trellis_root: str, model: str) -> None:
+    """Load weights once and texture workspaces received as JSON lines on stdin."""
+    proto_fd = os.dup(1)
+    saved_stderr = os.dup(2)
+    os.dup2(saved_stderr, 1)  # Startup logs never mix with the JSON protocol pipe.
+    try:
+        with os.fdopen(proto_fd, "w", buffering=1, encoding="utf-8") as proto:
+            with contextlib.redirect_stdout(sys.stderr):
+                pipeline = _prepare_pipeline(trellis_root, model)
+            proto.write(json.dumps({"ready": True}) + "\n")
+            for raw in sys.stdin:
+                line = raw.strip()
+                if not line:
+                    continue
+                work = Path(json.loads(line)["work"])
+                try:
+                    with _redirect_stdio(work / "texture.log", saved_stderr):
+                        texture_one(work, pipeline)
+                except Exception as exc:
+                    with (work / "texture.log").open("a", encoding="utf-8") as log:
+                        traceback.print_exc(file=log)
+                    proto.write(json.dumps({"ok": False, "error": str(exc)}) + "\n")
+                else:
+                    proto.write(json.dumps({"ok": True}) + "\n")
+    finally:
+        os.close(saved_stderr)
 
 
 def cache_identity(root: Path) -> dict:
@@ -193,5 +270,7 @@ def check(root: Path) -> dict:
 if __name__ == "__main__":
     if sys.argv[1] == '--check':
         print(json.dumps(check(Path(sys.argv[2]))))
+    elif sys.argv[1] == '--serve':
+        serve(sys.argv[2], sys.argv[3])
     else:
         run(Path(sys.argv[1]))

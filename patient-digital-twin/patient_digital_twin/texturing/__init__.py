@@ -6,11 +6,15 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
+import selectors
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from typing import IO
 
 import numpy as np
 
@@ -23,7 +27,7 @@ from .tiles import MissingTextureDefault, TextureReference, default_texture_refe
 WORKER = Path(__file__).with_name('_trellis.py')
 
 __all__ = ['MissingTextureDefault', 'TextureOptions', 'TextureReference', 'TextureResult', 'TextureRuntime',
-           'check_runtime', 'default_texture_reference', 'texture_mesh']
+           'TextureWorker', 'check_runtime', 'default_texture_reference', 'texture_mesh']
 
 
 @dataclass(frozen=True)
@@ -83,9 +87,124 @@ def check_runtime(runtime: TextureRuntime) -> dict:
     return json.loads(result.stdout.splitlines()[-1])
 
 
+class TextureWorker:
+    """Persistent TRELLIS.2 subprocess that keeps weights loaded across multiple meshes.
+
+    Started lazily on the first uncached mesh and shut down cleanly on exit, so cached
+    runs spawn nothing and GPU memory is always released when the context closes.
+    """
+
+    def __init__(self, runtime: TextureRuntime, model: str = MODEL) -> None:
+        self.runtime = runtime
+        self.model = model
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._stderr: IO[bytes] | None = None
+
+    def __enter__(self) -> TextureWorker:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def _start(self) -> None:
+        if self._proc is not None:
+            return
+        trellis_root = str(Path(self.runtime.checkout).expanduser().resolve())
+        self._stderr = tempfile.TemporaryFile(mode='w+b')
+        self._proc = subprocess.Popen(
+            [sys.executable, str(WORKER), '--serve', trellis_root, self.model],
+            cwd=trellis_root,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=self._stderr,
+            bufsize=0,
+        )
+        try:
+            reply = self._read_reply(self.runtime.timeout_s)
+        except Exception:
+            tail = self._read_stderr_tail()
+            self.close()
+            raise RuntimeError(f'TRELLIS.2 worker failed to start:\n{tail}') from None
+        if not reply or not reply.get('ready'):
+            tail = self._read_stderr_tail()
+            self.close()
+            raise RuntimeError(f'TRELLIS.2 worker exited before ready:\n{tail}')
+
+    def _read_stderr_tail(self, limit: int = 4000) -> str:
+        if self._stderr is None:
+            return ''
+        self._stderr.flush()
+        self._stderr.seek(0)
+        return self._stderr.read().decode('utf-8', errors='replace')[-limit:]
+
+    def _read_reply(self, timeout_s: float) -> dict | None:
+        assert self._proc is not None and self._proc.stdout is not None
+        fd = self._proc.stdout.fileno()
+        deadline = time.monotonic() + timeout_s
+        chunks = bytearray()
+        with selectors.DefaultSelector() as selector:
+            selector.register(fd, selectors.EVENT_READ)
+            while b'\n' not in chunks:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    raise subprocess.TimeoutExpired(self._proc.args, timeout_s)
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    break
+                chunks.extend(chunk)
+        if not chunks:
+            return None
+        return json.loads(chunks.decode('utf-8').splitlines()[0])
+
+    def run(self, work: Path) -> None:
+        """Texture one prepared attempt directory using the resident pipeline."""
+        self._start()
+        assert self._proc is not None and self._proc.stdin is not None
+        payload = (json.dumps({'work': str(work)}) + '\n').encode('utf-8')
+        try:
+            self._proc.stdin.write(payload)
+            self._proc.stdin.flush()
+            reply = self._read_reply(self.runtime.timeout_s)
+        except subprocess.TimeoutExpired:
+            self.close()
+            raise
+        except (OSError, ValueError):
+            self.close()
+            raise RuntimeError(f'TRELLIS.2 texturing failed; diagnostics: {work / "texture.log"}') from None
+        if reply is None:
+            self.close()
+            raise RuntimeError(f'TRELLIS.2 texturing failed; diagnostics: {work / "texture.log"}')
+        if not reply.get('ok'):
+            raise RuntimeError(f'TRELLIS.2 texturing failed; diagnostics: {work / "texture.log"}')
+
+    def close(self) -> None:
+        proc, self._proc = self._proc, None
+        stderr, self._stderr = self._stderr, None
+        if proc is not None:
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+            if proc.stdout is not None:
+                proc.stdout.close()
+        if stderr is not None:
+            stderr.close()
+
+
 def texture_mesh(
     mesh: MeshGeometry, reference: TextureReference, options: TextureOptions | None = None, *,
     runtime: TextureRuntime, workspace: str | Path, identity: dict | None = None,
+    worker: TextureWorker | None = None,
 ) -> TextureResult:
     """Generate appearance on an existing mesh without modifying its vertices or triangles.
 
@@ -94,7 +213,8 @@ def texture_mesh(
     Completed inference is reused for identical geometry, tile, options and model
     identity. Each attempt has its own directory; failures retain their diagnostics.
     Pass identity=check_runtime(runtime) when texturing several meshes to run the
-    preflight once instead of once per mesh.
+    preflight once instead of once per mesh, and worker=TextureWorker(runtime) to keep
+    the model weights loaded across meshes.
     """
     from PIL import Image
 
@@ -122,14 +242,17 @@ def texture_mesh(
     work = Path(tempfile.mkdtemp(prefix='attempt-', dir=root))
     np.savez(work / 'mesh.npz', vertices=vertices, faces=faces)
     (work / 'config.json').write_text(json.dumps(config, indent=2) + '\n')
-    with (work / 'texture.log').open('w') as log:
-        result = subprocess.run(
-            [sys.executable, str(WORKER), str(work)],
-            cwd=config['trellis_root'], stdout=log, stderr=subprocess.STDOUT,
-            check=False, timeout=runtime.timeout_s,
-        )
-    if result.returncode:
-        raise RuntimeError(f'TRELLIS.2 texturing failed; diagnostics: {work / "texture.log"}')
+    if worker is not None:
+        worker.run(work)
+    else:
+        with (work / 'texture.log').open('w') as log:
+            result = subprocess.run(
+                [sys.executable, str(WORKER), str(work)],
+                cwd=config['trellis_root'], stdout=log, stderr=subprocess.STDOUT,
+                check=False, timeout=runtime.timeout_s,
+            )
+        if result.returncode:
+            raise RuntimeError(f'TRELLIS.2 texturing failed; diagnostics: {work / "texture.log"}')
     output = _load_result(vertices, faces, work, options, reference)
     (work / 'complete.json').write_text(json.dumps(output.metadata, indent=2) + '\n')
     return output
