@@ -3,11 +3,18 @@
 """Small scene handoff, executed inside Blender through upstream Blender MCP.
 
 Blender modules are imported inside each function: other code imports this module
-only to locate the file it sends to Blender.
+only to locate the file it sends to Blender or to share pure-NumPy boundary checks.
 """
+from __future__ import annotations
+
 import contextlib
 import json
 from pathlib import Path
+from typing import Any
+
+# Margin (in CT voxels) within which a mesh surface counts as overlapping a CT scan boundary face.
+SCAN_BOUNDARY_VOXELS = 3.0
+SCAN_BOUNDARY_EXITS_FILE = 'scan_boundary_exits.json'
 
 USD_IMPORT_OPTIONS = dict(import_visible_only=False, property_import_mode='ALL', merge_parent_xform=False)
 USD_EXPORT_OPTIONS = dict(export_animation=False, export_materials=True, generate_preview_surface=True,
@@ -112,70 +119,129 @@ def _editing_scene(settings):
     return scene
 
 
-def _component_boundary_faces(obj, scan_bounds):
-    """Return touched CT scan boundary faces for each connected component of Blender mesh ``obj``."""
-    from collections import deque
+def _face_components(vertices: Any, triangles: Any) -> list[Any]:
+    """Split welded triangles across manifold (2-face) edges, matching ``trimesh.split``."""
+    from collections import defaultdict, deque
 
     import numpy as np
 
-    mesh = obj.data
-    n = len(mesh.vertices)
-    if n == 0:
+    if not len(triangles):
         return []
-    mw = np.array(obj.matrix_world, dtype=float)
-    coords = np.empty((n, 3), dtype=float)
-    mesh.vertices.foreach_get('co', coords.ravel())
-    world = coords @ mw[:3, :3].T + mw[:3, 3]
-    shape = np.asarray(scan_bounds['shape'], dtype=float)
-    inv_m = np.linalg.inv(np.asarray(scan_bounds['array_index_to_blender_m'], dtype=float))
-    idx = world @ inv_m[:3, :3].T + inv_m[:3, 3]
-    tol = float(scan_bounds.get('tolerance_voxels', 3.0))
-
-    # Weld exact coincident vertices so UV seams do not split components.
-    _, inverse = np.unique(coords, axis=0, return_inverse=True)
-    m = int(inverse.max()) + 1
-    adj = [[] for _ in range(m)]
-    for edge in mesh.edges:
-        a, b = int(inverse[edge.vertices[0]]), int(inverse[edge.vertices[1]])
-        if a != b:
-            adj[a].append(b)
-            adj[b].append(a)
-    vis = [False] * m
-    comp_id = [-1] * m
-    n_comp = 0
-    for start in range(m):
-        if vis[start]:
+    _, inverse = np.unique(vertices, axis=0, return_inverse=True)
+    faces = inverse[triangles]
+    edge_to_faces = defaultdict(list)
+    for face_idx, (a, b, c) in enumerate(faces):
+        for u, v in ((a, b), (b, c), (c, a)):
+            if u != v:
+                edge_to_faces[(min(u, v), max(u, v))].append(face_idx)
+    neighbors: list[list[int]] = [[] for _ in range(len(faces))]
+    for shared in edge_to_faces.values():
+        if len(shared) == 2:
+            f0, f1 = shared
+            neighbors[f0].append(f1)
+            neighbors[f1].append(f0)
+    seen = [False] * len(faces)
+    components = []
+    for start in range(len(faces)):
+        if seen[start]:
             continue
-        q = deque([start])
-        vis[start] = True
-        while q:
-            u = q.popleft()
-            comp_id[u] = n_comp
-            for v in adj[u]:
-                if not vis[v]:
-                    vis[v] = True
-                    q.append(v)
-        n_comp += 1
-    vert_comp = np.array([comp_id[int(i)] for i in inverse], dtype=int)
+        seen[start] = True
+        queue = deque([start])
+        group = []
+        while queue:
+            cur = queue.popleft()
+            group.append(cur)
+            for nxt in neighbors[cur]:
+                if not seen[nxt]:
+                    seen[nxt] = True
+                    queue.append(nxt)
+        components.append(vertices[np.unique(triangles[group])])
+    return components
 
-    axes = ('i', 'j', 'k')
-    result = []
-    for cid in range(n_comp):
-        sub = idx[vert_comp == cid]
-        faces = set()
-        for axis, name in enumerate(axes):
-            other = [a for a in range(3) if a != axis]
-            within = np.all((sub[:, other] >= -tol) & (sub[:, other] <= (shape[other] - 1.0) + tol), axis=1)
-            if not np.any(within):
-                continue
-            coord = sub[within, axis]
-            if np.any((coord >= -tol) & (coord <= tol)):
-                faces.add(f'{name}_lo')
-            hi = shape[axis] - 1.0
-            if np.any((coord >= hi - tol) & (coord <= hi + tol)):
-                faces.add(f'{name}_hi')
-        result.append(faces)
-    return result
+
+def scan_boundary_faces(points, scan_bounds, *, in_blender_m: bool = False) -> set[str]:
+    """Return the CT boundary faces (``i_lo``, ``i_hi``, ...) overlapped by ``points``."""
+    import numpy as np
+
+    pts = np.asarray(points, dtype=float)
+    if not len(pts):
+        return set()
+    shape = np.asarray(scan_bounds['shape'], dtype=float)
+    key = 'array_index_to_blender_m' if in_blender_m else 'array_index_to_scan'
+    inv_to_space = np.linalg.inv(np.asarray(scan_bounds[key], dtype=float))
+    tol = float(scan_bounds.get('tolerance_voxels', SCAN_BOUNDARY_VOXELS))
+    idx = pts @ inv_to_space[:3, :3].T + inv_to_space[:3, 3]
+    faces: set[str] = set()
+    for axis, name in enumerate(('i', 'j', 'k')):
+        other = [a for a in range(3) if a != axis]
+        within_footprint = np.all((idx[:, other] >= -tol) & (idx[:, other] <= (shape[other] - 1.0) + tol), axis=1)
+        if not np.any(within_footprint):
+            continue
+        coord = idx[within_footprint, axis]
+        if np.any((coord >= -tol) & (coord <= tol)):
+            faces.add(f'{name}_lo')
+        hi = shape[axis] - 1.0
+        if np.any((coord >= hi - tol) & (coord <= hi + tol)):
+            faces.add(f'{name}_hi')
+    return faces
+
+
+def validate_boundary_exit(organ: str, reason: str, component_faces: list[set[str]]) -> list[str]:
+    """Verify a requested scan-boundary exit is backed by genuine CT boundary overlap; return touched faces."""
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError(f'{organ}: scan-boundary exit requires a concise non-empty reason')
+    if not component_faces:
+        raise ValueError(f'{organ}: mesh has no vertices')
+    if len(component_faces) == 1:
+        if not component_faces[0]:
+            raise ValueError(
+                f'{organ}: scan-boundary exit is only allowed when the anatomy overlaps a CT scan boundary; '
+                'this surface lies completely inside the scan volume'
+            )
+    else:
+        if not all(component_faces):
+            interior = [i for i, faces in enumerate(component_faces) if not faces]
+            raise ValueError(
+                f'{organ}: scan-boundary exit is only allowed when every component overlaps a CT scan boundary; '
+                f'interior component(s) {interior} must be bridged or removed'
+            )
+        # A scan-boundary split leaves and re-enters the same face; opposite faces indicate an interior break.
+        for i, faces in enumerate(component_faces):
+            if not any(faces & other for j, other in enumerate(component_faces) if j != i):
+                raise ValueError(
+                    f'{organ}: scan-boundary exit rejected because component {i} (faces {sorted(faces)}) '
+                    'does not share a CT scan boundary face with any other component; bridge the interior break'
+                )
+    return sorted(set().union(*component_faces))
+
+
+def _component_boundary_faces(obj, scan_bounds):
+    """Return touched CT scan boundary faces for each face-connected component of Blender mesh ``obj``."""
+    import bpy
+    import numpy as np
+
+    evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    mesh = evaluated.to_mesh()
+    try:
+        mesh.calc_loop_triangles()
+        n_verts, n_tris = len(mesh.vertices), len(mesh.loop_triangles)
+        if not n_verts or not n_tris:
+            return []
+        coords = np.empty(n_verts * 3, dtype=float)
+        mesh.vertices.foreach_get('co', coords)
+        triangles = np.empty(n_tris * 3, dtype=int)
+        mesh.loop_triangles.foreach_get('vertices', triangles)
+    finally:
+        evaluated.to_mesh_clear()
+    local_to_world = np.array(obj.matrix_world, dtype=float)
+    return [
+        scan_boundary_faces(
+            comp @ local_to_world[:3, :3].T + local_to_world[:3, 3],
+            scan_bounds,
+            in_blender_m=True,
+        )
+        for comp in _face_components(coords.reshape(-1, 3), triangles.reshape(-1, 3))
+    ]
 
 
 def _verify_boundary_exit_in_scene(scene, settings, organ, reason):
@@ -195,29 +261,7 @@ def _verify_boundary_exit_in_scene(scene, settings, organ, reason):
     obj = next((o for o in scene.objects if o.type == 'MESH' and o.data.get('i4h_path') == target_path), None)
     if obj is None:
         raise ValueError(f'{organ}: mesh {target_path} not found in editing scene')
-    comp_faces = _component_boundary_faces(obj, scan_bounds)
-    if not comp_faces:
-        raise ValueError(f'{organ}: mesh has no vertices')
-    if len(comp_faces) == 1:
-        if not comp_faces[0]:
-            raise ValueError(
-                f'{organ}: scan-boundary exit is only allowed when the anatomy overlaps a CT scan boundary; '
-                'this surface lies completely inside the scan volume'
-            )
-    else:
-        if not all(comp_faces):
-            interior = [i for i, f in enumerate(comp_faces) if not f]
-            raise ValueError(
-                f'{organ}: scan-boundary exit is only allowed when every component overlaps a CT scan boundary; '
-                f'interior component(s) {interior} must be bridged or removed'
-            )
-        for i, faces in enumerate(comp_faces):
-            if not any(faces & other for j, other in enumerate(comp_faces) if j != i):
-                raise ValueError(
-                    f'{organ}: scan-boundary exit rejected because component {i} (faces {sorted(faces)}) '
-                    'does not share a CT scan boundary face with any other component; bridge the interior break'
-                )
-    return sorted(set().union(*comp_faces))
+    return validate_boundary_exit(organ, reason, _component_boundary_faces(obj, scan_bounds))
 
 
 def mark_scan_boundary_clipped(directory, organ, reason):
@@ -226,10 +270,10 @@ def mark_scan_boundary_clipped(directory, organ, reason):
     settings = json.loads((folder / 'edit.json').read_text())
     scene = _editing_scene(settings)
     faces = _verify_boundary_exit_in_scene(scene, settings, organ, reason)
-    path = folder / 'scan_boundary_exits.json'
+    path = folder / SCAN_BOUNDARY_EXITS_FILE
     exits = json.loads(path.read_text()) if path.is_file() else {}
     exits[organ] = {'reason': reason.strip(), 'faces': faces}
-    tmp = folder / '.scan_boundary_exits.json'
+    tmp = folder / f'.{SCAN_BOUNDARY_EXITS_FILE}'
     tmp.write_text(json.dumps(exits, indent=2) + '\n')
     tmp.replace(path)
     return exits[organ]
@@ -247,7 +291,7 @@ def check_asset(directory):
         raise ValueError('Leave Edit Mode before exporting')
     if any(o.type not in {'MESH', 'EMPTY', 'LIGHT', 'CAMERA'} for o in scene.objects):
         raise ValueError('Only mesh edits, materials and textures are supported')
-    exits_path = folder / 'scan_boundary_exits.json'
+    exits_path = folder / SCAN_BOUNDARY_EXITS_FILE
     if exits_path.is_file():
         for organ, entry in json.loads(exits_path.read_text()).items():
             reason = entry.get('reason', '') if isinstance(entry, dict) else str(entry)

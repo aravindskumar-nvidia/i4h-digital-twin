@@ -99,6 +99,7 @@ class TextureWorker:
         self.model = model
         self._proc: subprocess.Popen[bytes] | None = None
         self._stderr: IO[bytes] | None = None
+        self._rx_buffer = bytearray()
 
     def __enter__(self) -> TextureWorker:
         return self
@@ -110,6 +111,7 @@ class TextureWorker:
         if self._proc is not None:
             return
         trellis_root = str(Path(self.runtime.checkout).expanduser().resolve())
+        self._rx_buffer.clear()
         self._stderr = tempfile.TemporaryFile(mode='w+b')
         self._proc = subprocess.Popen(
             [sys.executable, str(WORKER), '--serve', trellis_root, self.model],
@@ -137,24 +139,32 @@ class TextureWorker:
         self._stderr.seek(0)
         return self._stderr.read().decode('utf-8', errors='replace')[-limit:]
 
+    def _diagnostics(self, work: Path) -> str:
+        log = work / 'texture.log'
+        if log.is_file() and log.stat().st_size > 0:
+            return f'diagnostics: {log}'
+        tail = self._read_stderr_tail()
+        return f'diagnostics: {log}\n{tail}' if tail else f'diagnostics: {log}'
+
     def _read_reply(self, timeout_s: float) -> dict | None:
         assert self._proc is not None and self._proc.stdout is not None
         fd = self._proc.stdout.fileno()
         deadline = time.monotonic() + timeout_s
-        chunks = bytearray()
         with selectors.DefaultSelector() as selector:
             selector.register(fd, selectors.EVENT_READ)
-            while b'\n' not in chunks:
+            while b'\n' not in self._rx_buffer:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or not selector.select(remaining):
                     raise subprocess.TimeoutExpired(self._proc.args, timeout_s)
                 chunk = os.read(fd, 4096)
                 if not chunk:
                     break
-                chunks.extend(chunk)
-        if not chunks:
+                self._rx_buffer.extend(chunk)
+        if b'\n' not in self._rx_buffer:
             return None
-        return json.loads(chunks.decode('utf-8').splitlines()[0])
+        line, _, rest = self._rx_buffer.partition(b'\n')
+        self._rx_buffer = bytearray(rest)
+        return json.loads(line.decode('utf-8'))
 
     def run(self, work: Path) -> None:
         """Texture one prepared attempt directory using the resident pipeline."""
@@ -169,17 +179,20 @@ class TextureWorker:
             self.close()
             raise
         except (OSError, ValueError):
+            details = self._diagnostics(work)
             self.close()
-            raise RuntimeError(f'TRELLIS.2 texturing failed; diagnostics: {work / "texture.log"}') from None
+            raise RuntimeError(f'TRELLIS.2 texturing failed; {details}') from None
         if reply is None:
+            details = self._diagnostics(work)
             self.close()
-            raise RuntimeError(f'TRELLIS.2 texturing failed; diagnostics: {work / "texture.log"}')
+            raise RuntimeError(f'TRELLIS.2 texturing failed; {details}')
         if not reply.get('ok'):
-            raise RuntimeError(f'TRELLIS.2 texturing failed; diagnostics: {work / "texture.log"}')
+            raise RuntimeError(f'TRELLIS.2 texturing failed; {self._diagnostics(work)}')
 
     def close(self) -> None:
         proc, self._proc = self._proc, None
         stderr, self._stderr = self._stderr, None
+        self._rx_buffer.clear()
         if proc is not None:
             if proc.stdin is not None:
                 try:

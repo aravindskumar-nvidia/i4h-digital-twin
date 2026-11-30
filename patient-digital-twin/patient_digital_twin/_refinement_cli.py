@@ -113,15 +113,25 @@ def pop_refinement_workflow(options: dict) -> PatientWorkflow | None:
     texture_fields = {'texture_seed': 'seed', 'texture_resolution': 'resolution',
                       'texture_size': 'texture_size', 'texture_steps': 'steps',
                       'texture_roughness': 'roughness', 'match_reference_color': 'match_reference_color'}
+    skip_cleanup = values['cleanup'] is False or (
+        values['agent_task'] in {'texture', 'refine'}
+        and values['cleanup'] is not True
+        and not cleanup_values
+    )
+    textures = {
+        name: TextureReference.load(path)
+        for name, path in parse_references(values['texture'] or [], '--texture').items()
+    }
+    texture_options = TextureOptions(**{
+        field: values[key] for key, field in texture_fields.items() if values[key] is not None
+    })
+    policy = {key: values[key] for key in ('default_textures', 'missing_texture') if values[key] is not None}
     return PatientWorkflow(
-        cleanup=None if values['cleanup'] is False or (values['agent_task'] in {'texture', 'refine'}
-            and values['cleanup'] is not True and not cleanup_values) else CleanupOptions(**cleanup_values),
+        cleanup=None if skip_cleanup else CleanupOptions(**cleanup_values),
         agent=AgentOptions(**agent_values) if agent_values else None,
-        textures={name: TextureReference.load(path) for name, path in
-                  parse_references(values['texture'] or [], '--texture').items()},
+        textures=textures,
         texture_runtime=runtime,
-        texture_options=TextureOptions(**{field: values[key] for key, field in texture_fields.items()
-                                          if values[key] is not None}),
+        texture_options=texture_options,
         workspace=values['workspace'],
-        **{key: values[key] for key in ('default_textures', 'missing_texture') if values[key] is not None},
+        **policy,
     )

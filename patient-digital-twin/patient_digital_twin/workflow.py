@@ -9,7 +9,7 @@ import os
 import shutil
 import tempfile
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
@@ -100,8 +100,8 @@ class PatientWorkflow:
                   'agent': self.agent is not None, 'retained_materials_no_default': sorted(retained)}
         if repair_body:
             report['repair']['before_cleanup'] = _repair(body)
-        if self.cleanup:
-            report['cleanup'] = self._clean(body)
+        if self.cleanup is not None:
+            report['cleanup'] = self._clean(body, self.cleanup)
             if repair_body:
                 report['repair']['after_cleanup'] = _repair(body)
         checkpoint = Checkpoint.create(
@@ -136,13 +136,6 @@ class PatientWorkflow:
             return result
         overrides = dict(agent_overrides or {})
         continuation = overrides.pop('prompt', None)
-        agent = None
-        if state['agent']:
-            options = dict(state['agent'], targets=tuple(state['agent']['targets']))
-            if overrides.get('backend', options['backend']) != options['backend']:
-                # The saved model, effort and limits belong to the previous backend.
-                options.update(model=None, effort=None, max_turns=None, budget_usd=None, token_budget=None)
-            agent = AgentOptions(**dict(options, **overrides))
         if edited_asset is not None:
             edited = Path(edited_asset).expanduser().resolve()
             if not edited.is_file():
@@ -150,6 +143,20 @@ class PatientWorkflow:
             checkpoint.update(edited=str(edited), stage='textures')
         if output is not None:
             checkpoint.update(output=str(_new_output(output, state['export']['format'])))
+        agent = None
+        if state['agent'] and not state.get('edited'):
+            options = dict(state['agent'], targets=tuple(state['agent']['targets']))
+            refs = dict(options.get('anatomy_references') or {})
+            for organ, spec in list(refs.items()):
+                if str(spec).lower().endswith('.glb') and not Path(spec).is_file():
+                    saved = checkpoint.folder / 'agent/references' / organ / 'reference.glb'
+                    if saved.is_file():
+                        refs[organ] = str(saved)
+            options['anatomy_references'] = refs
+            if overrides.get('backend', options['backend']) != options['backend']:
+                # The saved model, effort and limits belong to the previous backend.
+                options.update(model=None, effort=None, max_turns=None, budget_usd=None, token_budget=None)
+            agent = AgentOptions(**dict(options, **overrides))
         runtime = state['texture_runtime']
         workflow = cls(
             cleanup=None, agent=agent, default_textures=False, workspace=checkpoint.folder.parent,
@@ -175,12 +182,11 @@ class PatientWorkflow:
         spacing_m = export['centerline_spacing_mm'] * .001
         edited = Path(state['edited']) if state.get('edited') else None
         texturing = None
-        if textures:
+        if textures and self.texture_runtime is not None:
             # Check the texture runtime and model access before an agent session, not after it.
-            assert self.texture_runtime is not None
             texturing = self.texture_runtime, check_runtime(self.texture_runtime)
-        if self.agent and edited is None:
-            edited = self._edit(checkpoint, body, original_graphs, spacing_m, resuming, continuation)
+        if self.agent is not None and edited is None:
+            edited = self._edit(checkpoint, body, original_graphs, self.agent, spacing_m, resuming, continuation)
         edited_stage = assets.read_edited_geometry(body, edited) if edited else None
         if texturing:
             runtime, identity = texturing
@@ -250,9 +256,8 @@ class PatientWorkflow:
         root.mkdir(parents=True, exist_ok=True)
         return root
 
-    def _clean(self, body: HumanBody) -> dict:
+    def _clean(self, body: HumanBody, cleanup: CleanupOptions) -> dict:
         """Fill holes in and smooth every enabled surface in place; return the measurements."""
-        assert self.cleanup is not None
         report = {}
         for name, structure in body.anatomy.structures.items():
             if structure.is_empty:
@@ -263,7 +268,7 @@ class PatientWorkflow:
                 report[name] = {'skipped': 'already_textured'}
                 continue
             try:
-                result = prepare_surface(structure.mesh, self.cleanup)
+                result = prepare_surface(structure.mesh, cleanup)
             except ValueError as error:
                 raise ValueError(f'Cleanup failed for {name}: {error}') from error
             structure.mesh, structure.centerline = result.mesh, None
@@ -271,23 +276,29 @@ class PatientWorkflow:
         return report
 
     def _edit(self, checkpoint: Checkpoint, body: HumanBody, original_graphs: dict[str, CenterlineGraph],
-              spacing_m: float, resuming: bool, continuation: str | None) -> Path:
+              agent: AgentOptions, spacing_m: float, resuming: bool, continuation: str | None) -> Path:
         """Run or resume the agent session and record its published USD."""
         # The agent session needs the editing extra, which other runs do not install.
         from .agent.session import edit_asset, resume_asset
 
-        assert self.agent is not None
         run = checkpoint.folder
         _restore_topology(body, original_graphs, (), spacing_m)
         published = run / 'edited' / 'input.usdc'
+        agent_dir = run / 'agent'
         if resuming and published.is_file():
             # The previous attempt published its edit but stopped before recording it.
             edited = published
-        elif resuming:
-            edited = resume_asset(run / 'agent', run / 'edited', self.agent, continuation=continuation)
+        elif resuming and (agent_dir / 'task_prompt.txt').is_file():
+            edited = resume_asset(agent_dir, run / 'edited', agent, continuation=continuation)
         else:
-            source = body.export_to_usd(run / 'input.usdc', repair_body=checkpoint.state['export']['repair_body'])
-            edited = edit_asset(source, run / 'edited', self.agent, workspace=run / 'agent')
+            shutil.rmtree(agent_dir, ignore_errors=True)
+            source = run / 'input.usdc'
+            if not source.is_file():
+                body.export_to_usd(source, repair_body=checkpoint.state['export']['repair_body'])
+            if continuation:
+                prompt = f'{agent.prompt}\n\nAdditional recovery instructions:\n{continuation}'.strip()
+                agent = replace(agent, prompt=prompt)
+            edited = edit_asset(source, run / 'edited', agent, workspace=agent_dir)
         checkpoint.update(edited=str(edited), stage='textures')
         return edited
 

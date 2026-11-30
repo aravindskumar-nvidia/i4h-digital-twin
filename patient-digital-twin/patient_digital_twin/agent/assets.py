@@ -241,16 +241,19 @@ def _merge_materials(original, edited, meshes, paths, token):
     for material in materials:
         Sdf.CopySpec(edited.GetRootLayer(), material.GetPath(), original.GetRootLayer(), remap[material.GetPath()])
     remap.update({p.GetPath(): Sdf.Path(path) for p, path in zip(meshes, paths)})
+
+    def retarget(targets):
+        for before, after in remap.items():
+            targets = [p.ReplacePrefix(before, after) if p.HasPrefix(before) else p for p in targets]
+        return targets
+
     for root_path in remap.values():
         for prim in Usd.PrimRange(original.GetPrimAtPath(root_path)):
             for prop in prim.GetProperties():
-                targets = prop.GetTargets() if isinstance(prop, Usd.Relationship) else prop.GetConnections()
-                for before, after in remap.items():
-                    targets = [p.ReplacePrefix(before, after) if p.HasPrefix(before) else p for p in targets]
                 if isinstance(prop, Usd.Relationship):
-                    prop.SetTargets(targets)
-                elif targets:
-                    prop.SetConnections(targets)
+                    prop.SetTargets(retarget(prop.GetTargets()))
+                elif connections := retarget(prop.GetConnections()):
+                    prop.SetConnections(connections)
 
 
 def _copy_textures(stage, workspace, destination):

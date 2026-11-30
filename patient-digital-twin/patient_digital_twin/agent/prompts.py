@@ -64,13 +64,15 @@ COMMON = (
 )
 
 
-def build_prompt(task: str | None, targets=(), custom: str = '', *, references=(),
-                 major_branching: bool = False) -> str:
-    """Build explicit scope and operation instructions without interpreting free text."""
+def validate_task_scope(task: str | None, targets=(), custom: str = '', *, references=(),
+                        major_branching: bool = False) -> tuple[str, ...]:
+    """Validate task, target, and reference combinations; return canonical ordered target names."""
     if task is None:
         if not custom.strip():
             raise ValueError('Choose --agent-task or provide --agent-prompt')
-        return custom
+        if major_branching:
+            raise ValueError('--major-branching applies only to complete or repair')
+        return tuple(dict.fromkeys(targets or references))
     if task not in TASKS:
         raise ValueError(f'Unknown agent task: {task}')
     names = tuple(dict.fromkeys(targets or references))
@@ -85,6 +87,15 @@ def build_prompt(task: str | None, targets=(), custom: str = '', *, references=(
         raise ValueError('Anatomy references must belong to the selected agent targets')
     if major_branching and task not in {'complete', 'repair'}:
         raise ValueError('--major-branching applies only to complete or repair')
+    return names
+
+
+def build_prompt(task: str | None, targets=(), custom: str = '', *, references=(),
+                 major_branching: bool = False) -> str:
+    """Build explicit scope and operation instructions without interpreting free text."""
+    names = validate_task_scope(task, targets, custom, references=references, major_branching=major_branching)
+    if task is None:
+        return custom
     return (f'Operation: {task}.\nTargets: {", ".join(names)}.\n'
             + TASKS[task] + '\n\n' + COMMON
             + ('\nAdditional user instructions:\n' + custom if custom.strip() else ''))

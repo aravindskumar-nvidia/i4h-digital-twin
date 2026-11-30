@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 
 from ..references import resolve_references
-from .prompts import build_prompt
+from .prompts import validate_task_scope
 
 BACKENDS = ('codex', 'claude')
 # Codex sessions use these unless a model or effort is given; Claude uses its SDK defaults.
@@ -76,6 +76,6 @@ class AgentOptions(SessionOptions):
 
     def __post_init__(self):
         super().__post_init__()
-        build_prompt(self.task, self.targets, self.prompt, references=self.anatomy_references,
-                     major_branching=self.include_major_branches)
+        validate_task_scope(self.task, self.targets, self.prompt, references=self.anatomy_references,
+                            major_branching=self.include_major_branches)
         resolve_references(self.anatomy_references, self.include_major_branches)

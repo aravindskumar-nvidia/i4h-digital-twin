@@ -109,8 +109,13 @@ def main(argv: list[str] | None = None) -> int:
         checkpoint, edited = workspace / 'edited.blend', workspace / 'edited.usdc'
         if not all((workspace / name).is_file() for name in ('edit.json', 'original.usdc')):
             cli.error('Workspace must contain edit.json and original.usdc')
-        if not checkpoint.is_file() and (command == 'resume' or not edited.is_file()):
-            cli.error('Resume requires edited.blend. Finalize requires edited.blend or edited.usdc')
+        if command == 'resume':
+            if not checkpoint.is_file() and not (workspace / 'input.usdc').is_file():
+                cli.error('Resume requires edited.blend or input.usdc')
+            if not (workspace / 'task_prompt.txt').is_file():
+                cli.error('Resume requires task_prompt.txt')
+        elif not checkpoint.is_file() and not edited.is_file():
+            cli.error('Finalize requires edited.blend or edited.usdc')
     try:
         if command == 'edit':
             assert isinstance(options, AgentOptions)
@@ -119,7 +124,7 @@ def main(argv: list[str] | None = None) -> int:
         elif command == 'resume':
             settings = load_workspace(workspace)
             session.run(workspace, settings, output, options, prompt=session.resume_prompt(workspace, args.prompt),
-                        fresh=False, mcp=mcp)
+                        fresh=not checkpoint.is_file(), mcp=mcp)
         elif not edited.is_file() or (checkpoint.is_file() and checkpoint.stat().st_mtime_ns > edited.stat().st_mtime_ns):
             # The saved scene is newer than its export, so export it again before publishing.
             settings = load_workspace(workspace)

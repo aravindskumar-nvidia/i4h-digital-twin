@@ -59,6 +59,8 @@ def load_pipeline(model: str):
     class TexturePipeline(Trellis2TexturingPipeline):
         model_names_to_load = ["shape_slat_encoder", "tex_slat_decoder", "tex_slat_flow_model_1024"]
 
+    # Bypass Trellis2TexturingPipeline.from_pretrained, which unconditionally loads
+    # unused shape-generation sub-models and the BiRefNet background remover.
     pipeline = Pipeline.from_pretrained.__func__(TexturePipeline, model, "texturing_pipeline.json")
     config = pipeline._pretrained_args
     pipeline.tex_slat_sampler = getattr(samplers, config["tex_slat_sampler"]["name"])(
@@ -91,11 +93,8 @@ def _prepare_pipeline(trellis_root: str, model: str):
     torch.set_grad_enabled(False)
     pipeline = load_pipeline(model)
     # On high-VRAM GPUs (>=24 GiB), keep sub-models resident on GPU instead of shuttling per step.
-    get_props = getattr(torch.cuda, "get_device_properties", None)
-    if callable(get_props):
-        with contextlib.suppress(Exception):
-            if get_props(0).total_memory >= FULL_GPU_VRAM_BYTES:
-                pipeline.low_vram = False
+    if torch.cuda.get_device_properties(0).total_memory >= FULL_GPU_VRAM_BYTES:
+        pipeline.low_vram = False
     pipeline.cuda()
     return pipeline
 
@@ -159,9 +158,7 @@ def texture_one(work: Path, pipeline) -> None:
     Image.fromarray(packed[..., 1]).save(work / "roughness.png")
     np.savez(work / "textured.npz", vertex_map=vmap, faces=faces, uv=textured.visual.uv)
     (work / "config.json").write_text(json.dumps(config, indent=2) + "\n")
-    empty_cache = getattr(torch.cuda, "empty_cache", None)
-    if callable(empty_cache):
-        empty_cache()
+    torch.cuda.empty_cache()
 
 
 def run(work: Path) -> None:

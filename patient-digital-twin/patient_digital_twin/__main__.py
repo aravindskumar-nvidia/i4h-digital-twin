@@ -34,7 +34,7 @@ from nibabel.filebasedimages import ImageFileError
 
 from . import scan_volume
 from ._refinement_cli import add_refinement_arguments, pop_refinement_workflow
-from .agent import BLENDER_MODES, AssetValidationError
+from .agent import BACKENDS, BLENDER_MODES, AssetValidationError
 from .anatomy import CATALOG, canonical_name, is_vessel
 from .body import HumanBody
 from .export import USD_SUFFIXES
@@ -213,6 +213,40 @@ def parser() -> argparse.ArgumentParser:
     return result
 
 
+_RESUME_SESSION_FLAGS = {
+    'backend': 'backend',
+    'model': 'model',
+    'effort': 'effort',
+    'blender_mode': 'blender_mode',
+    'timeout': 'timeout_s',
+    'max_turns': 'max_turns',
+    'budget_usd': 'budget_usd',
+    'token_budget': 'token_budget',
+    'max_repairs': 'max_repairs',
+}
+
+
+def _resume_parser() -> argparse.ArgumentParser:
+    resume = argparse.ArgumentParser(
+        prog='patient-digital-twin resume',
+        description='Resume the full patient pipeline from its checkpoint',
+    )
+    resume.add_argument('--workspace', type=Path, required=True)
+    resume.add_argument('--output', type=Path)
+    resume.add_argument('--edited-asset', type=Path, help='Already published editor USD to continue from')
+    resume.add_argument('--backend', choices=BACKENDS)
+    resume.add_argument('--model')
+    resume.add_argument('--effort')
+    resume.add_argument('--blender-mode', choices=BLENDER_MODES)
+    resume.add_argument('--timeout', type=float)
+    resume.add_argument('--max-turns', type=int)
+    resume.add_argument('--budget-usd', type=float)
+    resume.add_argument('--token-budget', type=int)
+    resume.add_argument('--max-repairs', type=int)
+    resume.add_argument('prompt', nargs='?', help='Optional recovery instructions for a resumed agent edit')
+    return resume
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point: run the pipeline and print the output path.
 
@@ -223,24 +257,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv and argv[0] == 'setup':
         return setup_main(argv[1:])
-    if argv and argv[0] == 'resume':
-        resume = argparse.ArgumentParser(description='Resume the full patient pipeline from its checkpoint')
-        resume.add_argument('--workspace', type=Path, required=True)
-        resume.add_argument('--output', type=Path)
-        resume.add_argument('--edited-asset', type=Path, help='Already published editor USD to continue from')
-        resume.add_argument('--token-budget', type=int)
-        resume.add_argument('--blender-mode', choices=BLENDER_MODES)
-        args = resume.parse_args(argv[1:])
-        overrides = {key: value for key, value in (('token_budget', args.token_budget),
-                                                   ('blender_mode', args.blender_mode)) if value is not None}
-        print(PatientWorkflow.resume(args.workspace, output=args.output, edited_asset=args.edited_asset,
-                                     agent_overrides=overrides))
-        return 0
-    cli = parser()
+    resuming = bool(argv and argv[0] == 'resume')
+    cli = _resume_parser() if resuming else parser()
     try:
-        options = vars(cli.parse_args(argv))
-        workflow = pop_refinement_workflow(options)
-        result = run_pipeline(**options, workflow=workflow)
+        if resuming:
+            args = cli.parse_args(argv[1:])
+            overrides = {
+                field: getattr(args, flag)
+                for flag, field in _RESUME_SESSION_FLAGS.items()
+                if getattr(args, flag) is not None
+            }
+            if args.prompt:
+                overrides['prompt'] = args.prompt
+            result = PatientWorkflow.resume(
+                args.workspace, output=args.output, edited_asset=args.edited_asset, agent_overrides=overrides
+            )
+        else:
+            options = vars(cli.parse_args(argv))
+            workflow = pop_refinement_workflow(options)
+            result = run_pipeline(**options, workflow=workflow)
     except ImageFileError as exc:
         print(f"error: cannot read the input image: {exc} (a Git LFS pointer or an interrupted download?)",
               file=sys.stderr)

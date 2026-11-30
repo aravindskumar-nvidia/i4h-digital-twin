@@ -61,20 +61,25 @@ async def blender_call(config: dict, function: str, workspace: Path) -> None:
 
 def start(source: str | Path, workspace: Path, options: AgentOptions) -> tuple[dict, str]:
     """Prepare a new workspace for ``options``; return its settings and saved task prompt."""
+    import json
+
     settings = prepare(Path(source), workspace)
     for name in options.targets or options.anatomy_references:
         if '/HumanBody/Anatomy/' + name not in settings['paths']:
             raise ValueError(f'Agent target is not in the patient asset: {name}')
     prompt = build_prompt(options.task, options.targets, options.prompt,
                           references=options.anatomy_references, major_branching=options.include_major_branches)
+    dirty = False
     if options.anatomy_references:
         prompt += prepare_references(workspace, options.anatomy_references, options.include_major_branches,
-                                     operation=options.task)
-        settings = load_workspace(workspace)
+                                     operation=options.task, settings=settings)
+        dirty = True
     if options.task in {'complete', 'repair'} and (scan_vessels := [
             name for name in options.targets if name not in options.anatomy_references and is_vessel(name)]):
-        prompt += prepare_scan_vessels(workspace, scan_vessels)
-        settings = load_workspace(workspace)
+        prompt += prepare_scan_vessels(workspace, scan_vessels, settings=settings)
+        dirty = True
+    if dirty:
+        (workspace / 'edit.json').write_text(json.dumps(settings))
     (workspace / 'task_prompt.txt').write_text(prompt)
     return settings, prompt
 
@@ -148,9 +153,12 @@ def edit_asset(source: str | Path, output: str | Path, options: AgentOptions, *,
 
 def resume_asset(workspace: Path, output: Path, options: SessionOptions, *,
                  continuation: str | None = None) -> Path:
-    """Reopen the workspace's saved scene, continue its task, and publish to ``output``."""
+    """Reopen the workspace's saved scene (or prepared input if unsaved), continue its task, and publish."""
     settings = load_workspace(workspace)
-    if not (workspace / 'edited.blend').is_file():
-        raise ValueError('Agent resume requires edited.blend')
-    run(workspace, settings, output, options, prompt=resume_prompt(workspace, continuation), fresh=False)
+    fresh = not (workspace / 'edited.blend').is_file()
+    if fresh and not (workspace / 'input.usdc').is_file():
+        raise ValueError('Agent resume requires edited.blend or input.usdc')
+    if not (workspace / 'task_prompt.txt').is_file():
+        raise ValueError('Agent resume requires task_prompt.txt')
+    run(workspace, settings, output, options, prompt=resume_prompt(workspace, continuation), fresh=fresh)
     return published_path(output, settings)
