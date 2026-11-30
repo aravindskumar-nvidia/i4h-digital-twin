@@ -974,4 +974,3 @@ def test_cli_validation_error_exits_cleanly_without_usage_dump(tmp_path, monkeyp
     assert code == 1
     assert 'error: colon: completion requires one connected surface, found 2' in err
     assert 'usage:' not in err
-

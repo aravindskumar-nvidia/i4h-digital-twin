@@ -22,8 +22,8 @@ walkthrough see the [quickstart](../README.md); for the exported USD layout see 
 | [`workflow.py`](../patient_digital_twin/workflow.py) | `PatientWorkflow`: mesh repair, cleanup, optional agent edit and texturing around the exporters, resumable from a checkpoint | `quality`, `surface`, `texturing`, `agent`, `export` |
 | [`surface.py`](../patient_digital_twin/surface.py) | `CleanupOptions`, `prepare_surface` | `geometry`, VTK and trimesh (lazy) |
 | [`references.py`](../patient_digital_twin/references.py) | Anatomy reference catalog and local GLB resolution: `resolve_references`, `load_references` | `anatomy`, reference downloads |
-| [`texturing/`](../patient_digital_twin/texturing/) | `TextureReference` tiles, `texture_mesh`, and the TRELLIS.2 worker process | `anatomy`, `geometry` |
-| [`agent/`](../patient_digital_twin/agent/) | `AgentOptions` and `SessionOptions`; `session` runs one Blender session, `backends` the Claude/Codex loop, `assets` the USD handoff, `completion` reference/CT prep and geometry checks, `prompts` agent instructions, `runtime` the Blender process | `references`, OpenUSD, MCP and agent SDKs (lazy) |
+| [`texturing/`](../patient_digital_twin/texturing/__init__.py) | `TextureReference` tiles, `texture_mesh`, and the TRELLIS.2 worker process | `anatomy`, `geometry` |
+| [`agent/`](../patient_digital_twin/agent/__init__.py) | `AgentOptions` and `SessionOptions`; `session` runs one Blender session, `backends` the Claude/Codex loop, `assets` the USD handoff, `completion` reference/CT prep and geometry checks, `prompts` agent instructions, `runtime` the Blender process | `references`, OpenUSD, MCP and agent SDKs (lazy) |
 | [`setup.py`](../patient_digital_twin/setup.py) | `patient-digital-twin setup editing` and `setup texture` | `agent.runtime`, `_texture_setup` |
 
 `scan_volume.py` re-exports `xray_simulator.scan_volume`; edit the implementation in sensor-simulation.
