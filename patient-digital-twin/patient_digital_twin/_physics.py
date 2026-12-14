@@ -12,10 +12,17 @@ import numpy as np
 from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics, Vt
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
-from trimesh import graph as mesh_graph, triangles
+from trimesh import graph as mesh_graph
+from trimesh import triangles
 
 from .anatomy import canonical_name
-from .geometry import centerline_spacing, mesh_centerline, rigid_transform, transform_points, validate_triangles
+from .geometry import (
+    centerline_spacing,
+    mesh_centerline,
+    rigid_transform,
+    transform_points,
+    validate_triangles,
+)
 
 # Representative bulk densities (kg/m³), ICRU 44, Table 1 in PMC3125081.
 # For hollow structures the closed envelope includes contents. These are estimates.
