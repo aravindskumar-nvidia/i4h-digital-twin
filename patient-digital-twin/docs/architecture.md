@@ -15,6 +15,7 @@ walkthrough see the [quickstart](../README.md); for the exported USD layout see 
 | [`importers.py`](../patient_digital_twin/importers.py) | `SegmentationImporter`, `NVSegmentImporter`, `NVGenerateImporter`, `SimpleImporter` | `anatomy`, `geometry`, `scan_volume` |
 | [`geometry.py`](../patient_digital_twin/geometry.py) | `CenterlineGraph`, transforms, `mask_to_mesh`, `voxelize_mesh`, centerline extraction | NumPy, scikit-image, SciPy, VTK (lazy) |
 | [`export.py`](../patient_digital_twin/export.py) | `export_to_usd`, `export_patient_twin`, `write_artifacts`, `vessel_regions`, and `vessel_label_volume` / `write_vessel_artifacts` (shared with the asset editor) | `geometry`, `quality`, `vessels`, OpenUSD (lazy) |
+| [`catalog.py`](../patient_digital_twin/catalog.py) | `package_anatomy`, `AnatomyCatalog` (SimReady packaging and I4H metadata discovery) | `anatomy`, `export`, `_physics`, `_simready`, `_catalog_usd`, jsonschema, Pillow (lazy) |
 | [`vessels.py`](../patient_digital_twin/vessels.py) | `VESSEL_STIFFNESS`, `TERRITORY_STIFFNESS`, `vessel_stiffness`, `circulation`, `SOURCES` | none |
 | [`quality.py`](../patient_digital_twin/quality.py) | `repair_mesh`, `bridge_label_gaps`, `repair` (the pre-export quality check) | NumPy, SciPy |
 | [`scan_volume.py`](../patient_digital_twin/scan_volume.py) | `ScanVolume`, `Conversion`, NIfTI/DICOM readers, `export_ct`, `replay` | NumPy, PyYAML, nibabel/SimpleITK (lazy) |

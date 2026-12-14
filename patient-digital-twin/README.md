@@ -469,6 +469,10 @@ Add `--headless` when no display is available.
 
 ## More detail
 
+Use [anatomy catalog packages](docs/catalog.md) to create a separate SimReady
+package from an existing USD or bundle. The I4H records support searches by
+patient, case and anatomy, including standalone organs.
+
 - [Package architecture](patient_digital_twin/README.md)
 - [USD layout and coordinate transforms](docs/usd.md)
 - [Example scripts and viewer](examples/README.md)
