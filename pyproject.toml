@@ -27,6 +27,7 @@ patient-usd = [
   "usd-core>=24.3; sys_platform != 'linux' or platform_machine != 'aarch64'",
   "usd-exchange>=2.2; sys_platform == 'linux' and platform_machine == 'aarch64'",
 ]
+patient-catalog = ["digital-twin[patient-pipeline]", "manifold3d>=4,<5", "trimesh>=4.5", "jsonschema>=4.18", "Pillow>=10"]
 patient-pipeline = ["digital-twin[patient-usd]", "vtk", "scipy>=1.10", "trimesh"]
 patient-dicom = ["SimpleITK>=2.3.0"]
 patient-nvsegment = ["torch>=2.4", "monai>=1.5", "pytorch-ignite>=0.5", "fire>=0.6", "einops>=0.7", "huggingface_hub>=0.20", "matplotlib>=3.7", "tqdm>=4.65", "scipy>=1.10"]
@@ -57,7 +58,7 @@ patient-texture = [
   "plyfile",
   "tqdm",
 ]
-dev = ["digital-twin[patient-pipeline,patient-dicom]", "Pillow>=10", "pytest>=8.0", "mypy>=1.10", "pydicom>=2.4"]
+dev = ["digital-twin[patient-pipeline,patient-dicom,patient-catalog]", "pytest>=8.0", "mypy>=1.10", "pydicom>=2.4"]
 
 [project.scripts]
 patient-digital-twin = "patient_digital_twin.__main__:main"
@@ -77,7 +78,7 @@ package-dir = { hospital_digital_twin = "hospital-digital-twin/hospital_digital_
 include-package-data = true
 
 [tool.setuptools.package-data]
-patient_digital_twin = ["data/textures/*.json", "data/textures/*.png", "data/textures/SOURCES.md", "data/anatomy/*.json"]
+patient_digital_twin = ["data/textures/*.json", "data/textures/*.png", "data/textures/SOURCES.md", "data/anatomy/*.json", "data/catalog/*.json"]
 sim_ready_assets = ["*.json"]
 
 [tool.pytest.ini_options]

@@ -23,6 +23,7 @@ Main functions:
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
@@ -227,7 +228,8 @@ def _warn_disconnected(manifest: Path, vessel_names: Sequence[str]) -> None:
 def parser() -> argparse.ArgumentParser:
     """Build importer, exporter, and optional refinement argument groups."""
     result = argparse.ArgumentParser(description=__doc__,
-        epilog='Prepare editing: patient-digital-twin setup. Resume: patient-digital-twin resume --workspace RUN_DIRECTORY')
+        epilog='Prepare editing: patient-digital-twin setup. Resume: patient-digital-twin resume --workspace RUN_DIRECTORY. '
+               'Catalog packaging: patient-digital-twin package --help')
     result.add_argument("--source", required=True, choices=("nvgenerate", "nvsegment"))
     result.add_argument("--input", type=Path, help="CT/MR NIfTI, DICOM CT directory, or volume.yaml (nvsegment)")
     result.add_argument("--classes", nargs="+", required=True, help="Named anatomy classes (spaces or commas), or all detected supported structures")
@@ -293,6 +295,7 @@ def _resume_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point: run the pipeline and print the output path.
 
+    ``package`` exports a catalog release from a finished USD or bundle.
     ``setup`` and ``resume`` subcommands prepare editing and continue a refinement run.
     Option errors exit with status 2 (argparse). An input image that cannot be read, such as an
     un-fetched Git LFS pointer, ends in one ``error:`` line and status 1 instead of a traceback.
@@ -300,6 +303,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv and argv[0] == 'setup':
         return setup_main(argv[1:])
+    if argv and argv[0] == 'package':
+        from .catalog import package_anatomy
+
+        command = argparse.ArgumentParser(prog="patient-digital-twin package",
+                                          description="Create a separate SimReady package and I4H anatomy records")
+        command.add_argument("--input", type=Path, required=True, help="Patient USD or schema-2 bundle")
+        command.add_argument("--metadata", type=Path, required=True, help="Public package settings in JSON")
+        command.add_argument("--output", type=Path, required=True, help="New package directory")
+        command.add_argument("--release", action="store_true", help="Require complete SR.004 metadata on every entry")
+        args = command.parse_args(argv[1:])
+        try:
+            settings = json.loads(args.metadata.read_text(encoding="utf-8"))
+            print(package_anatomy(args.input, args.output, metadata=settings, release=args.release))
+        except (OSError, ImportError, ValueError, yaml.YAMLError) as exc:
+            command.error(str(exc))
+        return 0
     resuming = bool(argv and argv[0] == 'resume')
     cli = _resume_parser() if resuming else parser()
     try:

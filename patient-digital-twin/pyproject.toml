@@ -22,6 +22,7 @@ usd = [
   "usd-core>=24.3; sys_platform != 'linux' or platform_machine != 'aarch64'",
   "usd-exchange>=2.2; sys_platform == 'linux' and platform_machine == 'aarch64'",
 ]
+catalog = ["patient-digital-twin[pipeline]", "manifold3d>=4,<5", "trimesh>=4.5", "jsonschema>=4.18", "Pillow>=10"]
 # USD export, centerlines and mesh cleanup.
 pipeline = ["patient-digital-twin[usd]", "vtk", "scipy>=1.10", "trimesh"]
 dicom = ["SimpleITK>=2.3.0"]
@@ -58,7 +59,7 @@ texture = [
   "tqdm",
 ]
 # Everything the test suite exercises.
-dev = ["patient-digital-twin[pipeline,dicom]", "Pillow>=10", "pytest>=8.0", "mypy>=1.10", "pydicom>=2.4"]
+dev = ["patient-digital-twin[pipeline,dicom,catalog]", "pytest>=8.0", "mypy>=1.10", "pydicom>=2.4"]
 
 [project.scripts]
 patient-digital-twin = "patient_digital_twin.__main__:main"
@@ -78,4 +79,4 @@ ignore_missing_imports = true
 follow_imports = "silent"
 
 [tool.setuptools.package-data]
-patient_digital_twin = ["data/textures/*.json", "data/textures/*.png", "data/textures/SOURCES.md", "data/anatomy/*.json"]
+patient_digital_twin = ["data/textures/*.json", "data/textures/*.png", "data/textures/SOURCES.md", "data/anatomy/*.json", "data/catalog/*.json"]

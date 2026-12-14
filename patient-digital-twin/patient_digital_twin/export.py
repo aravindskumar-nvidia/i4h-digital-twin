@@ -316,6 +316,32 @@ def vessel_label_volume(
     return labels.transpose(["kji".index(c) for c in scan.array_axes])
 
 
+def resolve_anatomy(path: Path) -> tuple[Path, dict | None]:
+    """Resolve a standalone layer or the anatomy artifact selected by a schema-2 bundle."""
+    path = path.expanduser().resolve()
+    if path.is_dir():
+        path /= "patient_twin.yaml"
+    manifest = None
+    if path.suffix.lower() in {".yaml", ".yml"}:
+        try:
+            manifest = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except yaml.YAMLError as exc:
+            raise ValueError("Invalid patient manifest") from exc
+        if not isinstance(manifest, dict) or manifest.get("schema_version") != 2:
+            raise ValueError("Expected a schema-2 patient bundle")
+        artifacts = manifest.get("artifacts")
+        name = artifacts.get("anatomy_usd") if isinstance(artifacts, dict) else None
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("Expected an anatomy_usd artifact")
+        folder = path.parent
+        path = (folder / name).resolve()
+        if Path(name).is_absolute() or ".." in Path(name).parts or not path.is_relative_to(folder):
+            raise ValueError("Anatomy artifact must be inside the bundle")
+    if path.suffix.lower() not in USD_SUFFIXES or not path.is_file():
+        raise ValueError("Expected a patient USD or patient_twin.yaml")
+    return path, manifest
+
+
 @leaves_body_unchanged
 def export_to_usd(body: HumanBody, path: str | Path, *, repair_body: bool = True) -> Path:
     """Write a standalone USD of ``body``: current pose, stored centerlines, and attached CT (native HU).
